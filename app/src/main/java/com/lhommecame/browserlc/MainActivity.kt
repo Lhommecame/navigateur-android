@@ -1,6 +1,9 @@
 package com.lhommecame.browserlc
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -12,6 +15,10 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RectF
 import android.graphics.Canvas
 import android.graphics.Outline
 import android.graphics.Typeface
@@ -31,6 +38,7 @@ import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
+import android.text.format.Formatter
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.KeyEvent
@@ -85,6 +93,8 @@ class MainActivity : Activity() {
     }
 
     private class MenuItem(val glyph: String, val label: String, val action: () -> Unit)
+
+    private class DlItem(val id: Long, val name: String, val status: Int, val done: Long, val total: Long)
 
     private val palettes = listOf(
         Palette("Violet LC", 0xFF7B2FF7.toInt()),
@@ -174,6 +184,22 @@ class MainActivity : Activity() {
     private val findButtons = ArrayList<TextView>()
     private var pageFullscreen = false
     private var managerPrivate = false
+    private var heroView: HeroView? = null
+    private var privWaves: WavesView? = null
+    private lateinit var privLayer: FrameLayout
+    private lateinit var privScroll: ScrollView
+    private lateinit var privCol: LinearLayout
+    private lateinit var privField: EditText
+    private val homePulses = ArrayList<ObjectAnimator>()
+    private val privPulses = ArrayList<ObjectAnimator>()
+    private lateinit var dlPanel: LinearLayout
+    private lateinit var dlList: ListView
+    private lateinit var dlEmpty: TextView
+    private var dlData: List<DlItem> = emptyList()
+    private lateinit var sheetLayer: FrameLayout
+    private lateinit var sheetScrim: View
+    private lateinit var sheetPanel: FrameLayout
+    private lateinit var sheetCol: LinearLayout
     private lateinit var tabModeActive: TextView
     private lateinit var tabModePrivate: TextView
     private val tabs = ArrayList<Tab>()
@@ -288,6 +314,8 @@ class MainActivity : Activity() {
         buildMainLayer()
         root.addView(mainLayer, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(browserLayer, FrameLayout.LayoutParams(MATCH, MATCH))
+        buildSheet()
+        root.addView(sheetLayer, FrameLayout.LayoutParams(MATCH, MATCH))
 
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
@@ -359,7 +387,9 @@ class MainActivity : Activity() {
 
         webHolder = FrameLayout(this)
 
-        bottomBar = LinearLayout(this)
+        val swipeBar = SwipeUpLayout(this)
+        swipeBar.onSwipeUp = { showSheet() }
+        bottomBar = swipeBar
         bottomBar.orientation = LinearLayout.HORIZONTAL
         backBtn = makeButton("‹") { if (web.canGoBack()) web.goBack() }
         fwdBtn = makeButton("›") { if (web.canGoForward()) web.goForward() }
@@ -424,6 +454,11 @@ class MainActivity : Activity() {
         buildTabPanel()
         content.addView(tabPanel, FrameLayout.LayoutParams(MATCH, MATCH))
 
+        buildPrivLayer()
+        content.addView(privLayer, FrameLayout.LayoutParams(MATCH, MATCH))
+        buildDownloadsPanel()
+        content.addView(dlPanel, FrameLayout.LayoutParams(MATCH, MATCH))
+
         mainLayer.addView(content, lpw(MATCH, 0, 1f))
         buildNav()
         mainLayer.addView(nav, lp(MATCH, WRAP))
@@ -433,6 +468,8 @@ class MainActivity : Activity() {
 
     private fun buildHome() {
         val acc = accent()
+        for (a in homePulses) a.cancel()
+        homePulses.clear()
         homeCol.removeAllViews()
 
         // En-tête
@@ -440,7 +477,10 @@ class MainActivity : Activity() {
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
         header.setPadding(dp(16), dp(14), dp(10), 0)
-        header.addView(img(R.drawable.img_logo), lp(dp(56), dp(34)))
+        val logo = img(R.drawable.img_logo)
+        logo.colorFilter = hueFilter(acc)
+        header.addView(logo, lp(dp(56), dp(34)))
+        pulse(logo, 1.08f, 1600, homePulses)
 
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
@@ -465,12 +505,14 @@ class MainActivity : Activity() {
         header.addView(dots, lp(dp(40), dp(44)))
         homeCol.addView(header, lp(MATCH, WRAP))
 
-        // Image principale
-        val hero = img(R.drawable.img_hero)
-        hero.adjustViewBounds = true
+        // Image principale animée
+        val baseBmp = BitmapFactory.decodeResource(resources, R.drawable.img_hero)
+        val glowBmp = BitmapFactory.decodeResource(resources, R.drawable.img_glow)
+        val hv = HeroView(this, baseBmp, glowBmp, RectF(190f, 60f, 640f, 340f), hueDelta(acc), acc)
+        heroView = hv
         val heroLp = lp(MATCH, WRAP)
         heroLp.topMargin = -dp(24)
-        homeCol.addView(hero, heroLp)
+        homeCol.addView(hv, heroLp)
 
         // Barre de recherche
         val bar = LinearLayout(this)
@@ -734,7 +776,9 @@ class MainActivity : Activity() {
     // ---------- Barre du bas ----------
 
     private fun buildNav() {
-        nav = LinearLayout(this)
+        val swipeNav = SwipeUpLayout(this)
+        swipeNav.onSwipeUp = { showSheet() }
+        nav = swipeNav
         nav.orientation = LinearLayout.HORIZONTAL
         val r = dp(24).toFloat()
         val g = GradientDrawable()
@@ -786,6 +830,7 @@ class MainActivity : Activity() {
             0 -> 0
             1 -> 1
             2 -> 2
+            5 -> 3
             else -> -1
         }
         val acc = accent()
@@ -931,11 +976,14 @@ class MainActivity : Activity() {
         screen = s
         browserLayer.visibility = if (s == 3) View.VISIBLE else View.GONE
         mainLayer.visibility = if (s == 3) View.GONE else View.VISIBLE
-        homeScroll.visibility = if (s == 0) View.VISIBLE else View.GONE
+        homeScroll.visibility = if (s == 0 && !isPrivHome()) View.VISIBLE else View.GONE
+        privLayer.visibility = if (s == 0 && isPrivHome()) View.VISIBLE else View.GONE
         listPanel.visibility = if (s == 1 || s == 2) View.VISIBLE else View.GONE
         tabPanel.visibility = if (s == 4) View.VISIBLE else View.GONE
+        dlPanel.visibility = if (s == 5) View.VISIBLE else View.GONE
         if (s == 1 || s == 2) refreshList()
         if (s == 4) refreshTabs()
+        if (s == 5) startDlPolling() else stopDlPolling()
         updateNav()
         applyBars()
         updateSecure()
@@ -957,6 +1005,709 @@ class MainActivity : Activity() {
         web.loadUrl(url)
         hideKeyboard()
         show(3)
+    }
+
+    // ================= Animations et mode privé =================
+
+    private fun isPrivHome(): Boolean = cur in tabs.indices && tabs[cur].priv
+
+    private fun hueDelta(acc: Int): Float {
+        val a = FloatArray(3)
+        Color.colorToHSV(acc, a)
+        val b = FloatArray(3)
+        Color.colorToHSV(0xFF7B2FF7.toInt(), b)
+        return a[0] - b[0]
+    }
+
+    private fun hueFilter(acc: Int): ColorMatrixColorFilter = ColorMatrixColorFilter(Hue.matrix(hueDelta(acc)))
+
+    private fun pulse(v: View, to: Float, ms: Long, list: ArrayList<ObjectAnimator>) {
+        val a = ObjectAnimator.ofPropertyValuesHolder(
+            v,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, to),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, to)
+        )
+        a.duration = ms
+        a.repeatCount = ValueAnimator.INFINITE
+        a.repeatMode = ValueAnimator.REVERSE
+        a.start()
+        list.add(a)
+    }
+
+    private fun pauseAnims() {
+        heroView?.pauseAnim()
+        privWaves?.pauseAnim()
+        for (a in homePulses) if (a.isRunning) a.pause()
+        for (a in privPulses) if (a.isRunning) a.pause()
+    }
+
+    private fun resumeAnims() {
+        heroView?.startAnim()
+        privWaves?.startAnim()
+        for (a in homePulses) if (a.isPaused) a.resume()
+        for (a in privPulses) if (a.isPaused) a.resume()
+    }
+
+    private fun buildPrivLayer() {
+        privLayer = FrameLayout(this)
+        privScroll = ScrollView(this)
+        privScroll.isVerticalScrollBarEnabled = false
+        privScroll.overScrollMode = View.OVER_SCROLL_NEVER
+        privCol = LinearLayout(this)
+        privCol.orientation = LinearLayout.VERTICAL
+        privScroll.addView(privCol, ViewGroup.LayoutParams(MATCH, WRAP))
+    }
+
+    private fun buildPrivHome() {
+        val acc = accent()
+        val dim = (acc and 0x00FFFFFF) or 0x99000000.toInt()
+        for (a in privPulses) a.cancel()
+        privPulses.clear()
+        privLayer.removeAllViews()
+        val waves = WavesView(this, acc)
+        privWaves = waves
+        privLayer.addView(waves, FrameLayout.LayoutParams(MATCH, MATCH))
+        privLayer.addView(privScroll, FrameLayout.LayoutParams(MATCH, MATCH))
+        privCol.removeAllViews()
+        val hue = hueFilter(acc)
+
+        // En-tête
+        val header = LinearLayout(this)
+        header.orientation = LinearLayout.HORIZONTAL
+        header.gravity = Gravity.CENTER_VERTICAL
+        header.setPadding(dp(16), dp(14), dp(10), 0)
+        val logo = img(R.drawable.img_logo)
+        logo.colorFilter = hue
+        header.addView(logo, lp(dp(56), dp(34)))
+        val title = SpannableStringBuilder("Browser")
+        val ts = title.length
+        title.append("LC")
+        title.setSpan(ForegroundColorSpan(acc), ts, title.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val titleLp = lp(WRAP, WRAP)
+        titleLp.leftMargin = dp(10)
+        header.addView(tv(title, 24f, WHITE, true), titleLp)
+        privCol.addView(header, lp(MATCH, WRAP))
+
+        // Puce "Navigation privée", bouton + et menu
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(dp(12), dp(10), dp(6), 0)
+        row.addView(View(this), lpw(0, dp(1), 1f))
+        val chip = LinearLayout(this)
+        chip.orientation = LinearLayout.HORIZONTAL
+        chip.gravity = Gravity.CENTER_VERTICAL
+        chip.background = rounded(0xFF140A2B.toInt(), 28, 1, dim)
+        chip.setPadding(dp(10), dp(6), dp(14), dp(6))
+        val hat = img(R.drawable.priv_hat)
+        hat.colorFilter = hue
+        chip.addView(hat, lp(dp(34), dp(30)))
+        val chipText = tv("Navigation privée", 15f, WHITE, false)
+        val chipTextLp = lp(WRAP, WRAP)
+        chipTextLp.leftMargin = dp(10)
+        chip.addView(chipText, chipTextLp)
+        val closeX = tv("✕", 16f, GRAY, true)
+        closeX.setPadding(dp(12), 0, 0, 0)
+        chip.addView(closeX, lp(WRAP, WRAP))
+        chip.setOnClickListener {
+            confirm("Quitter la navigation privée ? Tous les onglets privés seront fermés.") {
+                closeAllTabs(true)
+                show(0)
+            }
+        }
+        row.addView(chip, lp(WRAP, dp(48)))
+        val plus = tv("+", 30f, WHITE, false)
+        plus.gravity = Gravity.CENTER
+        plus.background = rounded(0xFF140A2B.toInt(), 12, 1, dim)
+        plus.setOnClickListener { openNewTab(true) }
+        val plusLp = lp(dp(48), dp(48))
+        plusLp.leftMargin = dp(12)
+        row.addView(plus, plusLp)
+        val dots = img(R.drawable.ic_dots)
+        dots.setPadding(dp(8), dp(8), dp(8), dp(8))
+        dots.setOnClickListener { showMenu() }
+        row.addView(dots, lp(dp(40), dp(48)))
+        privCol.addView(row, lp(MATCH, WRAP))
+
+        // Badge
+        val badge = img(R.drawable.priv_badge)
+        badge.colorFilter = hue
+        val badgeLp = lp(dp(170), dp(154))
+        badgeLp.gravity = Gravity.CENTER_HORIZONTAL
+        badgeLp.topMargin = dp(26)
+        privCol.addView(badge, badgeLp)
+        pulse(badge, 1.06f, 1800, privPulses)
+
+        // Titre
+        val big = SpannableStringBuilder("Mode privé ")
+        val bs = big.length
+        big.append("activé")
+        big.setSpan(ForegroundColorSpan(acc), bs, big.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val bigTv = tv(big, 30f, WHITE, true)
+        bigTv.gravity = Gravity.CENTER
+        val bigLp = lp(MATCH, WRAP)
+        bigLp.topMargin = dp(18)
+        privCol.addView(bigTv, bigLp)
+        val sub = tv("Votre navigation reste confidentielle", 16f, 0xFFCBC4EA.toInt(), false)
+        sub.gravity = Gravity.CENTER
+        val subLp = lp(MATCH, WRAP)
+        subLp.topMargin = dp(6)
+        privCol.addView(sub, subLp)
+        val line = View(this)
+        line.setBackgroundColor(acc)
+        val lineLp = lp(dp(90), dp(2))
+        lineLp.gravity = Gravity.CENTER_HORIZONTAL
+        lineLp.topMargin = dp(10)
+        privCol.addView(line, lineLp)
+
+        // Carte d'informations
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.background = rounded(0xCC0B0418.toInt(), 24, 1, dim)
+        card.setPadding(dp(22), dp(14), dp(18), dp(14))
+        val icons = intArrayOf(R.drawable.priv_i1, R.drawable.priv_i2, R.drawable.priv_i3, R.drawable.priv_i4)
+        val texts = arrayOf(
+            "Aucun historique enregistré",
+            "Aucun cookie conservé",
+            "Aucune donnée de saisie mémorisée",
+            "Votre activité n'est pas visible par d'autres utilisateurs de cet appareil"
+        )
+        for (i in icons.indices) {
+            val r = LinearLayout(this)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.gravity = Gravity.CENTER_VERTICAL
+            r.setPadding(0, dp(8), 0, dp(8))
+            val ic = img(icons[i])
+            r.addView(ic, lp(dp(28), dp(28)))
+            val tx = tv(texts[i], 15f, WHITE, false)
+            val txLp = lpw(0, WRAP, 1f)
+            txLp.leftMargin = dp(18)
+            r.addView(tx, txLp)
+            card.addView(r, lp(MATCH, WRAP))
+        }
+        val cardLp = lp(MATCH, WRAP)
+        cardLp.setMargins(dp(26), dp(26), dp(26), dp(26))
+        privCol.addView(card, cardLp)
+
+        // Barre de recherche
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.background = rounded(SEARCH_FILL, 28, 2, acc)
+        bar.setPadding(dp(18), 0, dp(14), 0)
+        bar.addView(img(R.drawable.ic_search), lp(dp(22), dp(22)))
+        privField = EditText(this)
+        privField.background = null
+        privField.setSingleLine()
+        privField.hint = "Rechercher ou saisir une adresse…"
+        privField.textSize = 16f
+        privField.setTextColor(WHITE)
+        privField.setHintTextColor(GRAY)
+        privField.imeOptions = EditorInfo.IME_ACTION_GO
+        privField.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        privField.setPadding(dp(12), 0, dp(8), 0)
+        privField.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_GO ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER)
+            ) {
+                val q = privField.text.toString()
+                privField.setText("")
+                openUrl(q)
+                true
+            } else false
+        }
+        bar.addView(privField, lpw(0, MATCH, 1f))
+        val mic = img(R.drawable.ic_mic)
+        mic.setPadding(dp(4), dp(4), dp(4), dp(4))
+        mic.setOnClickListener { startVoice() }
+        bar.addView(mic, lp(dp(32), dp(32)))
+        val barLp = lp(MATCH, dp(56))
+        barLp.setMargins(dp(16), 0, dp(16), dp(40))
+        privCol.addView(bar, barLp)
+    }
+
+    // ================= Téléchargements (dans l'app) =================
+
+    private fun rememberDownload(id: Long, name: String, url: String) {
+        val l = loadList("dl")
+        l.add(0, listOf(id.toString(), clean(name), clean(url)))
+        while (l.size > 100) l.removeAt(l.size - 1)
+        saveList("dl", l)
+    }
+
+    private fun forgetDownload(id: Long) {
+        val l = loadList("dl")
+        l.removeAll { it.isNotEmpty() && it[0] == id.toString() }
+        saveList("dl", l)
+    }
+
+    private val dlRunnable = object : Runnable {
+        override fun run() {
+            if (screen == 5) {
+                refreshDownloads()
+                root.postDelayed(this, 1000)
+            }
+        }
+    }
+
+    private fun startDlPolling() {
+        root.removeCallbacks(dlRunnable)
+        root.post(dlRunnable)
+    }
+
+    private fun stopDlPolling() {
+        root.removeCallbacks(dlRunnable)
+    }
+
+    private fun refreshDownloads() {
+        val recs = loadList("dl")
+        val items = ArrayList<DlItem>()
+        if (recs.isNotEmpty()) {
+            val ids = LongArray(recs.size) { recs[it][0].toLongOrNull() ?: -1L }
+            val names = HashMap<Long, String>()
+            for (r in recs) {
+                val id = r[0].toLongOrNull()
+                if (id != null) names[id] = if (r.size > 1) r[1] else "Fichier"
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val found = HashMap<Long, DlItem>()
+            val c = dm.query(DownloadManager.Query().setFilterById(*ids))
+            if (c != null) {
+                while (c.moveToNext()) {
+                    val id = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID))
+                    val st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                    val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                    val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                    found[id] = DlItem(id, names[id] ?: "Fichier", st, done, total)
+                }
+                c.close()
+            }
+            for (id in ids) {
+                val d = found[id]
+                if (d != null) items.add(d)
+            }
+            if (items.size != recs.size) {
+                val keep = ArrayList<List<String>>()
+                for (r in recs) {
+                    val id = r[0].toLongOrNull()
+                    if (id != null && found.containsKey(id)) keep.add(r)
+                }
+                saveList("dl", keep)
+            }
+        }
+        dlData = items
+        dlEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+        dlAdapter.notifyDataSetChanged()
+    }
+
+    private fun makeDlRow(): FrameLayout {
+        val row = FrameLayout(this)
+        row.setPadding(dp(14), dp(5), dp(14), dp(5))
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.background = rounded(CARD_FILL, 18, 1, CARD_STROKE)
+        card.setPadding(dp(16), dp(12), dp(16), dp(12))
+        val name = tv("", 16f, WHITE, true)
+        name.maxLines = 1
+        name.ellipsize = TextUtils.TruncateAt.END
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        bar.max = 100
+        val st = tv("", 13f, GRAY, false)
+        card.addView(name)
+        val barLp = lp(MATCH, dp(4))
+        barLp.setMargins(0, dp(8), 0, dp(6))
+        card.addView(bar, barLp)
+        card.addView(st)
+        row.addView(card, FrameLayout.LayoutParams(MATCH, WRAP))
+        return row
+    }
+
+    private val dlAdapter = object : BaseAdapter() {
+        override fun getCount(): Int = dlData.size
+        override fun getItem(position: Int): Any = dlData[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val row = (convertView as? FrameLayout) ?: makeDlRow()
+            val card = row.getChildAt(0) as LinearLayout
+            val d = dlData[position]
+            (card.getChildAt(0) as TextView).text = d.name
+            val bar = card.getChildAt(1) as ProgressBar
+            val st = card.getChildAt(2) as TextView
+            bar.progressTintList = ColorStateList.valueOf(accent())
+            val pct = if (d.total > 0) (d.done * 100 / d.total).toInt() else 0
+            when (d.status) {
+                DownloadManager.STATUS_SUCCESSFUL -> {
+                    bar.visibility = View.GONE
+                    st.text = "Terminé · " + Formatter.formatShortFileSize(this@MainActivity, d.total)
+                }
+                DownloadManager.STATUS_FAILED -> {
+                    bar.visibility = View.GONE
+                    st.text = "Échec du téléchargement"
+                }
+                DownloadManager.STATUS_PAUSED -> {
+                    bar.visibility = View.VISIBLE
+                    bar.progress = pct
+                    st.text = "En pause · " + pct + " %"
+                }
+                DownloadManager.STATUS_PENDING -> {
+                    bar.visibility = View.VISIBLE
+                    bar.progress = 0
+                    st.text = "En attente…"
+                }
+                else -> {
+                    bar.visibility = View.VISIBLE
+                    bar.progress = pct
+                    val tot = if (d.total > 0) Formatter.formatShortFileSize(this@MainActivity, d.total) else "?"
+                    st.text = pct.toString() + " % · " + Formatter.formatShortFileSize(this@MainActivity, d.done) + " / " + tot
+                }
+            }
+            return row
+        }
+    }
+
+    private fun buildDownloadsPanel() {
+        dlPanel = LinearLayout(this)
+        dlPanel.orientation = LinearLayout.VERTICAL
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        head.setPadding(dp(18), dp(18), dp(18), dp(10))
+        head.addView(tv("Téléchargements", 24f, WHITE, true), lpw(0, WRAP, 1f))
+        val clear = tv("Vider la liste", 14f, GRAY, true)
+        clear.setPadding(dp(8), dp(8), dp(8), dp(8))
+        clear.setOnClickListener {
+            confirm("Vider la liste ? Les fichiers téléchargés ne sont pas supprimés.") {
+                saveList("dl", emptyList())
+                refreshDownloads()
+            }
+        }
+        head.addView(clear, lp(WRAP, WRAP))
+        dlPanel.addView(head, lp(MATCH, WRAP))
+        dlEmpty = tv("Aucun téléchargement", 15f, GRAY, false)
+        dlEmpty.setPadding(dp(18), dp(24), dp(18), 0)
+        dlPanel.addView(dlEmpty, lp(MATCH, WRAP))
+        dlList = ListView(this)
+        dlList.divider = null
+        dlList.dividerHeight = 0
+        dlList.adapter = dlAdapter
+        dlList.setOnItemClickListener { _, _, pos, _ ->
+            if (pos in dlData.indices) {
+                val d = dlData[pos]
+                if (d.status == DownloadManager.STATUS_SUCCESSFUL) openDownloadedFile(d) else toast("Téléchargement non terminé")
+            }
+        }
+        dlList.setOnItemLongClickListener { _, _, pos, _ ->
+            if (pos in dlData.indices) dlMenu(dlData[pos])
+            true
+        }
+        dlPanel.addView(dlList, lpw(MATCH, 0, 1f))
+    }
+
+    private fun dlMenu(d: DlItem) {
+        val ok = d.status == DownloadManager.STATUS_SUCCESSFUL
+        val labels = if (ok) arrayOf("Ouvrir", "Partager", "Supprimer le fichier") else arrayOf("Annuler et supprimer")
+        dialogBuilder().setTitle(d.name).setItems(labels) { _, i ->
+            if (ok && i == 0) {
+                openDownloadedFile(d)
+            } else if (ok && i == 1) {
+                shareDownloadedFile(d)
+            } else {
+                removeDownload(d)
+            }
+        }.show()
+    }
+
+    private fun openDownloadedFile(d: DlItem) {
+        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val uri = dm.getUriForDownloadedFile(d.id)
+        if (uri == null) {
+            toast("Fichier introuvable")
+            return
+        }
+        val mime = dm.getMimeTypeForDownloadedFile(d.id) ?: "*/*"
+        val i = Intent(Intent.ACTION_VIEW)
+        i.setDataAndType(uri, mime)
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            toast("Aucune application pour ouvrir ce fichier")
+        }
+    }
+
+    private fun shareDownloadedFile(d: DlItem) {
+        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val uri = dm.getUriForDownloadedFile(d.id)
+        if (uri == null) {
+            toast("Fichier introuvable")
+            return
+        }
+        val i = Intent(Intent.ACTION_SEND)
+        i.type = dm.getMimeTypeForDownloadedFile(d.id) ?: "*/*"
+        i.putExtra(Intent.EXTRA_STREAM, uri)
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(Intent.createChooser(i, null))
+        } catch (e: Exception) {
+            toast("Partage impossible")
+        }
+    }
+
+    private fun removeDownload(d: DlItem) {
+        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        dm.remove(d.id)
+        forgetDownload(d.id)
+        refreshDownloads()
+        toast("Supprimé")
+    }
+
+    // ================= Menu du bas (balayage vers le haut) =================
+
+    private fun buildSheet() {
+        sheetLayer = FrameLayout(this)
+        sheetLayer.visibility = View.GONE
+        sheetScrim = View(this)
+        sheetScrim.setBackgroundColor(0x99000000.toInt())
+        sheetScrim.setOnClickListener { hideSheet() }
+        sheetLayer.addView(sheetScrim, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        sheetPanel = FrameLayout(this)
+        val r = dp(28).toFloat()
+        val g = GradientDrawable()
+        g.setColor(0xFF1E1B2B.toInt())
+        g.cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+        sheetPanel.background = g
+        sheetPanel.isClickable = true
+        val scroll = ScrollView(this)
+        scroll.isVerticalScrollBarEnabled = false
+        sheetCol = LinearLayout(this)
+        sheetCol.orientation = LinearLayout.VERTICAL
+        sheetCol.setPadding(dp(16), dp(16), dp(16), dp(28))
+        scroll.addView(sheetCol, ViewGroup.LayoutParams(MATCH, WRAP))
+        sheetPanel.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
+        val panelLp = FrameLayout.LayoutParams(MATCH, MATCH)
+        panelLp.topMargin = dp(70)
+        sheetLayer.addView(sheetPanel, panelLp)
+    }
+
+    private fun showSheet() {
+        if (sheetLayer.visibility == View.VISIBLE) return
+        buildSheetContent()
+        sheetLayer.visibility = View.VISIBLE
+        sheetScrim.alpha = 0f
+        sheetScrim.animate().alpha(1f).setDuration(220).start()
+        sheetPanel.translationY = dp(1000).toFloat()
+        sheetPanel.animate().translationY(0f).setDuration(260).start()
+    }
+
+    private fun hideSheet() {
+        if (sheetLayer.visibility != View.VISIBLE) return
+        sheetScrim.animate().alpha(0f).setDuration(200).start()
+        sheetPanel.animate().translationY(dp(1000).toFloat()).setDuration(230)
+            .withEndAction { sheetLayer.visibility = View.GONE }.start()
+    }
+
+    private fun sheetAction(action: () -> Unit): () -> Unit = {
+        hideSheet()
+        action()
+    }
+
+    private fun toggleCell(label: String, state: String, on: Boolean, iconRes: Int, glyph: String, onClick: () -> Unit): LinearLayout {
+        val acc = accent()
+        val cell = LinearLayout(this)
+        cell.orientation = LinearLayout.VERTICAL
+        cell.gravity = Gravity.CENTER_HORIZONTAL
+        val box = FrameLayout(this)
+        box.background = rounded(if (on) lighten(acc, 0.65f) else 0xFF2E2B3A.toInt(), 30, 0, 0)
+        val fg = if (on) 0xFF2B1B5C.toInt() else lighten(acc, 0.55f)
+        if (iconRes != 0) {
+            val ic = img(iconRes)
+            ic.setColorFilter(fg)
+            box.addView(ic, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+        } else {
+            val gl = tv(glyph, 24f, fg, true)
+            gl.gravity = Gravity.CENTER
+            box.addView(gl, FrameLayout.LayoutParams(MATCH, MATCH))
+        }
+        cell.addView(box, lp(MATCH, dp(64)))
+        val l = tv(label, 13f, WHITE, false)
+        l.gravity = Gravity.CENTER
+        l.maxLines = 1
+        l.ellipsize = TextUtils.TruncateAt.END
+        l.setPadding(0, dp(6), 0, 0)
+        cell.addView(l, lp(MATCH, WRAP))
+        val st = tv(state, 12f, GRAY, false)
+        st.gravity = Gravity.CENTER
+        cell.addView(st, lp(MATCH, WRAP))
+        cell.setOnClickListener { onClick() }
+        return cell
+    }
+
+    private fun sheetTile(label: String, iconRes: Int, glyph: String, onClick: () -> Unit): LinearLayout {
+        val fg = lighten(accent(), 0.55f)
+        val t = LinearLayout(this)
+        t.orientation = LinearLayout.HORIZONTAL
+        t.gravity = Gravity.CENTER_VERTICAL
+        t.background = rounded(0xFF2A2738.toInt(), 22, 0, 0)
+        t.setPadding(dp(16), dp(18), dp(12), dp(18))
+        if (iconRes != 0) {
+            val ic = img(iconRes)
+            ic.setColorFilter(fg)
+            t.addView(ic, lp(dp(26), dp(26)))
+        } else {
+            val gl = tv(glyph, 22f, fg, true)
+            gl.gravity = Gravity.CENTER
+            t.addView(gl, lp(dp(26), WRAP))
+        }
+        val l = tv(label, 15f, WHITE, true)
+        l.maxLines = 1
+        l.ellipsize = TextUtils.TruncateAt.END
+        val ll = lpw(0, WRAP, 1f)
+        ll.leftMargin = dp(14)
+        t.addView(l, ll)
+        t.setOnClickListener { onClick() }
+        return t
+    }
+
+    private fun sheetRow(glyph: String, title: String, subtitle: String, onClick: () -> Unit): LinearLayout {
+        val fg = lighten(accent(), 0.55f)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(dp(4), dp(12), dp(4), dp(12))
+        val box = FrameLayout(this)
+        box.background = rounded(0xFF2A2738.toInt(), 14, 0, 0)
+        val gl = tv(glyph, 22f, fg, true)
+        gl.gravity = Gravity.CENTER
+        box.addView(gl, FrameLayout.LayoutParams(MATCH, MATCH))
+        row.addView(box, lp(dp(50), dp(50)))
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.addView(tv(title, 17f, WHITE, false))
+        col.addView(tv(subtitle, 14f, GRAY, false))
+        val cl = lpw(0, WRAP, 1f)
+        cl.leftMargin = dp(16)
+        row.addView(col, cl)
+        row.setOnClickListener { onClick() }
+        return row
+    }
+
+    private fun buildSheetContent() {
+        val acc = accent()
+        val inBrowser = screen == 3
+        sheetCol.removeAllViews()
+
+        // Carte BrowserLC
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.HORIZONTAL
+        card.gravity = Gravity.CENTER_VERTICAL
+        card.background = rounded(0xFF2A2738.toInt(), 28, 0, 0)
+        card.setPadding(dp(18), dp(18), dp(14), dp(18))
+        val logo = img(R.drawable.img_logo)
+        logo.colorFilter = hueFilter(acc)
+        card.addView(logo, lp(dp(64), dp(40)))
+        val info = LinearLayout(this)
+        info.orientation = LinearLayout.VERTICAL
+        info.addView(tv("BrowserLC", 20f, WHITE, true))
+        info.addView(tv("Navigateur gratuit et sans pub", 13f, GRAY, false))
+        val pill = tv("Aucun compte requis", 13f, 0xFFFFFFFF.toInt(), true)
+        pill.background = rounded(acc, 20, 0, 0)
+        pill.setPadding(dp(14), dp(6), dp(14), dp(6))
+        val pillLp = lp(WRAP, WRAP)
+        pillLp.topMargin = dp(8)
+        info.addView(pill, pillLp)
+        val infoLp = lpw(0, WRAP, 1f)
+        infoLp.leftMargin = dp(14)
+        card.addView(info, infoLp)
+        val gear = img(R.drawable.nav_set)
+        gear.setColorFilter(0xFFCFCBD8.toInt())
+        gear.setPadding(dp(8), dp(8), dp(8), dp(8))
+        gear.setOnClickListener {
+            hideSheet()
+            showMenu()
+        }
+        card.addView(gear, lp(dp(44), dp(44)))
+        sheetCol.addView(card, lp(MATCH, WRAP))
+
+        // Réglages rapides
+        val toggles = LinearLayout(this)
+        toggles.orientation = LinearLayout.HORIZONTAL
+        val dark = isDark()
+        val cells = ArrayList<LinearLayout>()
+        cells.add(toggleCell("Mode sombre", if (dark) "Oui" else "Non", dark, R.drawable.ic_moon, "") {
+            prefs.edit().putInt("mode", if (dark) 2 else 1).apply()
+            hideSheet()
+            applyTheme()
+        })
+        cells.add(toggleCell("Version PC", if (desktop) "Oui" else "Non", desktop, 0, "▭") {
+            hideSheet()
+            setDesktop(!desktop)
+            if (screen == 3) web.reload()
+        })
+        cells.add(toggleCell("Privé", if (tabs[cur].priv) "Actif" else "Non", tabs[cur].priv, R.drawable.priv_hat, "") {
+            hideSheet()
+            openNewTab(true)
+        })
+        cells.add(toggleCell("Plein écran", if (pageFullscreen) "Oui" else "Non", pageFullscreen, 0, "▣") {
+            hideSheet()
+            if (inBrowser) setPageFullscreen(true) else toast("Ouvre d'abord une page")
+        })
+        for (c in cells) {
+            val cl = lpw(0, WRAP, 1f)
+            cl.setMargins(dp(4), 0, dp(4), 0)
+            toggles.addView(c, cl)
+        }
+        val togglesLp = lp(MATCH, WRAP)
+        togglesLp.topMargin = dp(16)
+        sheetCol.addView(toggles, togglesLp)
+
+        // Raccourcis
+        val tiles = ArrayList<LinearLayout>()
+        tiles.add(sheetTile("Nouvel onglet", 0, "+", sheetAction { openNewTab(false) }))
+        tiles.add(sheetTile("Onglets", 0, "□", sheetAction { openTabManager() }))
+        tiles.add(sheetTile("Favoris", R.drawable.nav_fav, "", sheetAction { show(2) }))
+        tiles.add(sheetTile("Téléchargements", R.drawable.nav_dl, "", sheetAction { show(5) }))
+        tiles.add(sheetTile("Historique", R.drawable.nav_history, "", sheetAction { show(1) }))
+        if (inBrowser) {
+            tiles.add(sheetTile("Rechercher", 0, "/", sheetAction { openFind() }))
+            tiles.add(sheetTile("Partager", 0, "↗", sheetAction { share() }))
+            tiles.add(sheetTile("Traduire", 0, "A", sheetAction { translatePage() }))
+            tiles.add(sheetTile("Zoom", 0, "±", sheetAction { zoomDialog() }))
+            tiles.add(sheetTile("PDF", 0, "P", sheetAction { savePdf() }))
+            tiles.add(sheetTile("Capture d'écran", 0, "◻", sheetAction { screenshot() }))
+        }
+        var i = 0
+        while (i < tiles.size) {
+            val rw = LinearLayout(this)
+            rw.orientation = LinearLayout.HORIZONTAL
+            for (j in 0 until 2) {
+                val tl = lpw(0, WRAP, 1f)
+                tl.setMargins(dp(4), dp(5), dp(4), dp(5))
+                if (i + j < tiles.size) rw.addView(tiles[i + j], tl) else rw.addView(View(this), tl)
+            }
+            val rwLp = lp(MATCH, WRAP)
+            if (i == 0) rwLp.topMargin = dp(14)
+            sheetCol.addView(rw, rwLp)
+            i += 2
+        }
+
+        // Liste
+        val listLp = lp(MATCH, WRAP)
+        listLp.topMargin = dp(10)
+        sheetCol.addView(sheetRow("◐", "Apparence", "Couleur et mode du thème", sheetAction { pickColor() }), listLp)
+        sheetCol.addView(
+            sheetRow("◎", "Moteur de recherche", engines[engineIndex()].name, sheetAction { pickEngine() }),
+            lp(MATCH, WRAP)
+        )
+        sheetCol.addView(
+            sheetRow("✕", "Effacer les données", "Cookies, cache et historique", sheetAction {
+                confirm("Effacer les cookies, le cache et l'historique ?") {
+                    clearBrowsingData()
+                    clearHistory()
+                }
+            }),
+            lp(MATCH, WRAP)
+        )
     }
 
     // ================= Onglets =================
@@ -1694,8 +2445,9 @@ class MainActivity : Activity() {
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            dm.enqueue(req)
-            toast("Téléchargement : $name")
+            val id = dm.enqueue(req)
+            rememberDownload(id, name, url)
+            toast("Téléchargement lancé : $name (voir Téléchargements)")
         } catch (e: Exception) {
             toast("Téléchargement impossible")
         }
@@ -1719,11 +2471,7 @@ class MainActivity : Activity() {
     }
 
     private fun openDownloads() {
-        try {
-            startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
-        } catch (e: Exception) {
-            toast("Impossible d'ouvrir les téléchargements")
-        }
+        show(5)
     }
 
     private fun startVoice() {
@@ -1752,6 +2500,10 @@ class MainActivity : Activity() {
     // ================= Bouton retour =================
 
     private fun handleBack() {
+        if (sheetLayer.visibility == View.VISIBLE) {
+            hideSheet()
+            return
+        }
         if (customView != null) {
             hideCustomView()
             return
@@ -1766,7 +2518,7 @@ class MainActivity : Activity() {
         }
         when (screen) {
             3 -> if (web.canGoBack()) web.goBack() else show(0)
-            1, 2 -> show(0)
+            1, 2, 5 -> show(0)
             4 -> show(if (prevScreen == 3 && tabs[cur].url.isBlank()) 0 else prevScreen)
             else -> finish()
         }
@@ -2022,6 +2774,7 @@ class MainActivity : Activity() {
         if (acc != homeAccent) {
             homeAccent = acc
             buildHome()
+            buildPrivHome()
         }
         updateNav()
         if (screen == 1 || screen == 2) listAction.setTextColor(acc)
@@ -2065,15 +2818,20 @@ class MainActivity : Activity() {
         super.onResume()
         web.onResume()
         applyTheme()
+        resumeAnims()
     }
 
     override fun onPause() {
+        pauseAnims()
         for (t in tabs) t.web?.onPause()
         saveTabs()
         super.onPause()
     }
 
     override fun onDestroy() {
+        for (a in homePulses) a.cancel()
+        for (a in privPulses) a.cancel()
+        stopDlPolling()
         webHolder.removeAllViews()
         for (t in tabs) {
             t.web?.destroy()
