@@ -11,12 +11,30 @@ android {
         applicationId = "com.lhommecame.browserlc"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionName = "0.2.0"
+    }
+
+    val keystorePath = System.getenv("KEYSTORE_FILE")
+    signingConfigs {
+        create("lc") {
+            if (keystorePath != null) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
-        release { isMinifyEnabled = false }
+        debug {
+            if (keystorePath != null) signingConfig = signingConfigs.getByName("lc")
+        }
+        release {
+            isMinifyEnabled = false
+            if (keystorePath != null) signingConfig = signingConfigs.getByName("lc")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
