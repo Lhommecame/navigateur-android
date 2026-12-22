@@ -56,6 +56,7 @@ import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -90,6 +91,8 @@ class MainActivity : Activity() {
         var loading: Boolean = false
         var thumb: Bitmap? = null
         var priv: Boolean = false
+        var blocked: Int = 0
+        var popup: Boolean = false
     }
 
     private class MenuItem(val glyph: String, val label: String, val action: () -> Unit)
@@ -184,6 +187,8 @@ class MainActivity : Activity() {
     private val findButtons = ArrayList<TextView>()
     private var pageFullscreen = false
     private var managerPrivate = false
+    private lateinit var adBlock: AdBlocker
+    private lateinit var shieldBtn: TextView
     private var heroView: HeroView? = null
     private var privWaves: WavesView? = null
     private lateinit var privLayer: FrameLayout
@@ -244,6 +249,9 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("browserlc", MODE_PRIVATE)
+        adBlock = AdBlocker(this)
+        adBlock.load()
+        adBlock.autoUpdateIfNeeded()
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         buildUi()
         setupBack()
@@ -357,7 +365,12 @@ class MainActivity : Activity() {
         topBar.orientation = LinearLayout.HORIZONTAL
         topBar.gravity = Gravity.CENTER_VERTICAL
         topBar.setPadding(dp(8), dp(6), dp(8), dp(6))
-        topBar.addView(urlField, lp(MATCH, dp(44)))
+        topBar.addView(urlField, lpw(0, dp(44), 1f))
+        shieldBtn = tv("⊘ 0", 13f, GRAY, true)
+        shieldBtn.gravity = Gravity.CENTER
+        shieldBtn.setPadding(dp(10), 0, dp(4), 0)
+        shieldBtn.setOnClickListener { openAdDashboard() }
+        topBar.addView(shieldBtn, lp(WRAP, dp(44)))
 
         findBar = LinearLayout(this)
         findBar.orientation = LinearLayout.HORIZONTAL
@@ -1652,6 +1665,13 @@ class MainActivity : Activity() {
             hideSheet()
             if (inBrowser) setPageFullscreen(true) else toast("Ouvre d'abord une page")
         })
+        cells.add(toggleCell("Pubs", if (adBlock.enabled) "Oui" else "Non", adBlock.enabled, 0, "⊘") {
+            adBlock.enabled = !adBlock.enabled
+            hideSheet()
+            toast(if (adBlock.enabled) "Bloqueur de pubs activé" else "Bloqueur de pubs désactivé")
+            updateShield()
+            if (screen == 3) web.reload()
+        })
         for (c in cells) {
             val cl = lpw(0, WRAP, 1f)
             cl.setMargins(dp(4), 0, dp(4), 0)
@@ -1696,6 +1716,10 @@ class MainActivity : Activity() {
         listLp.topMargin = dp(10)
         sheetCol.addView(sheetRow("◐", "Apparence", "Couleur et mode du thème", sheetAction { pickColor() }), listLp)
         sheetCol.addView(
+            sheetRow("⊘", "Protection", adBlock.blockedTotal().toString() + " éléments bloqués", sheetAction { openAdDashboard() }),
+            lp(MATCH, WRAP)
+        )
+        sheetCol.addView(
             sheetRow("◎", "Moteur de recherche", engines[engineIndex()].name, sheetAction { pickEngine() }),
             lp(MATCH, WRAP)
         )
@@ -1708,6 +1732,42 @@ class MainActivity : Activity() {
             }),
             lp(MATCH, WRAP)
         )
+    }
+
+    // ================= Bloqueur de publicités =================
+
+    private fun hostOf(u: String?): String? {
+        if (u == null || u.isEmpty()) return null
+        return try {
+            Uri.parse(u).host
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun injectCosmetic(view: WebView?, url: String?) {
+        val script = adBlock.cosmeticScript(hostOf(url))
+        if (script != null) view?.evaluateJavascript(script, null)
+    }
+
+    private fun updateShield() {
+        if (!::shieldBtn.isInitialized || cur !in tabs.indices) return
+        shieldBtn.text = "⊘ " + tabs[cur].blocked
+        shieldBtn.setTextColor(if (adBlock.enabled) accent() else GRAY)
+    }
+
+    private fun openAdDashboard() {
+        AdBlockDashboard.show(this, adBlock, hostOf(tabs[cur].url), tabs[cur].blocked, accent()) {
+            updateShield()
+        }
+    }
+
+    private fun closePopupTab(t: Tab) {
+        val i = tabs.indexOf(t)
+        if (i < 0) return
+        closeTab(i)
+        if (screen == 3) show(if (tabs[cur].url.isBlank()) 0 else 3)
+        toast("Pop-up publicitaire bloqué")
     }
 
     // ================= Onglets =================
@@ -1770,6 +1830,7 @@ class MainActivity : Activity() {
         progress.visibility = View.INVISIBLE
         updateBrowserNav()
         tabBtn.text = tabs.size.toString()
+        updateShield()
         urlField.hint = if (t.priv) "Navigation privée : adresse ou recherche" else "Rechercher ou saisir une adresse"
         updateSecure()
     }
@@ -2214,6 +2275,24 @@ class MainActivity : Activity() {
         }
 
         w.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                if (request == null) return null
+                val accept = request.requestHeaders?.get("Accept")
+                val u = request.url.toString()
+                if (!adBlock.shouldBlock(u, hostOf(t.url), request.isForMainFrame, accept)) return null
+                t.blocked++
+                adBlock.countBlocked()
+                if (request.isForMainFrame) {
+                    if (t.popup) root.post { closePopupTab(t) }
+                    return AdBlocker.blockedPage(u)
+                }
+                return AdBlocker.emptyResponse()
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                injectCosmetic(view, url)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
                 return when (uri.scheme) {
@@ -2228,6 +2307,7 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 t.loading = true
+                t.blocked = 0
                 if (url != null && !url.startsWith("data:")) t.url = url
                 if (isCur(t)) {
                     setLoading(true)
@@ -2246,6 +2326,8 @@ class MainActivity : Activity() {
                     updateBrowserNav()
                 }
                 if (!t.priv) addHistory(url, title)
+                injectCosmetic(view, url)
+                if (isCur(t)) updateShield()
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -2283,6 +2365,7 @@ class MainActivity : Activity() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 if (isCur(t)) {
                     progress.progress = newProgress
+                    updateShield()
                     progress.visibility = if (newProgress in 1..99) View.VISIBLE else View.INVISIBLE
                 }
             }
@@ -2297,6 +2380,7 @@ class MainActivity : Activity() {
                 if (!isUserGesture || resultMsg == null || tabs.size >= 20) return false
                 val nt = Tab()
                 nt.priv = t.priv
+                nt.popup = true
                 tabs.add(nt)
                 val nw = makeWebView(nt)
                 nt.web = nw
@@ -2587,6 +2671,7 @@ class MainActivity : Activity() {
             items.add(MenuItem("◻", "Capturer l'écran") { screenshot() })
         }
         items.add(MenuItem("", "") {})
+        items.add(MenuItem("⊘", "Bloqueur de pubs (" + adBlock.blockedTotal() + ")") { openAdDashboard() })
         items.add(MenuItem("◐", "Couleur du thème") { pickColor() })
         items.add(MenuItem("☾", "Mode : " + modeName()) { pickMode() })
         items.add(MenuItem("◎", "Moteur : " + engines[engineIndex()].name) { pickEngine() })
@@ -2823,6 +2908,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         pauseAnims()
+        adBlock.flush()
         for (t in tabs) t.web?.onPause()
         saveTabs()
         super.onPause()
