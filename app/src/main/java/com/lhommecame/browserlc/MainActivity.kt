@@ -37,6 +37,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.WindowManager
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
@@ -64,6 +65,9 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 
 class MainActivity : Activity() {
 
@@ -77,7 +81,10 @@ class MainActivity : Activity() {
         var pending: String? = null
         var loading: Boolean = false
         var thumb: Bitmap? = null
+        var priv: Boolean = false
     }
+
+    private class MenuItem(val glyph: String, val label: String, val action: () -> Unit)
 
     private val palettes = listOf(
         Palette("Violet LC", 0xFF7B2FF7.toInt()),
@@ -130,6 +137,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_VOICE = 55
+        private const val PRIV_PROFILE = "prive"
         private const val REQ_FILE = 56
         private const val REQ_STORAGE = 77
 
@@ -165,6 +173,9 @@ class MainActivity : Activity() {
     private lateinit var findCount: TextView
     private val findButtons = ArrayList<TextView>()
     private var pageFullscreen = false
+    private var managerPrivate = false
+    private lateinit var tabModeActive: TextView
+    private lateinit var tabModePrivate: TextView
     private val tabs = ArrayList<Tab>()
     private var cur = 0
     private var prevScreen = 0
@@ -927,6 +938,7 @@ class MainActivity : Activity() {
         if (s == 4) refreshTabs()
         updateNav()
         applyBars()
+        updateSecure()
     }
 
     private fun toUrl(input: String): String {
@@ -952,6 +964,7 @@ class MainActivity : Activity() {
     private fun isCur(t: Tab): Boolean = cur in tabs.indices && tabs[cur] === t
 
     private fun restoreTabs() {
+        cleanupPrivate()
         for (r in loadList("tabs")) {
             if (r.isNotEmpty() && tabs.size < 19) {
                 val t = Tab()
@@ -968,7 +981,7 @@ class MainActivity : Activity() {
     private fun saveTabs() {
         val l = ArrayList<List<String>>()
         for (t in tabs) {
-            if (t.url.startsWith("http")) l.add(listOf(clean(t.url), clean(t.title)))
+            if (!t.priv && t.url.startsWith("http")) l.add(listOf(clean(t.url), clean(t.title)))
         }
         saveList("tabs", l)
     }
@@ -1006,33 +1019,82 @@ class MainActivity : Activity() {
         progress.visibility = View.INVISIBLE
         updateBrowserNav()
         tabBtn.text = tabs.size.toString()
+        urlField.hint = if (t.priv) "Navigation privée : adresse ou recherche" else "Rechercher ou saisir une adresse"
+        updateSecure()
     }
 
-    private fun openNewTab() {
+    private fun openNewTab(priv: Boolean = false) {
         if (tabs.size >= 20) {
             toast("Maximum 20 onglets")
             return
         }
-        tabs.add(Tab())
+        if (priv && !privateSupported()) {
+            toast("Onglets privés non pris en charge par le WebView de cet appareil")
+            return
+        }
+        val t = Tab()
+        t.priv = priv
+        tabs.add(t)
         selectTab(tabs.size - 1)
         show(0)
     }
 
-    private fun openTabManager() {
-        if (screen == 3) captureThumb(tabs[cur])
-        prevScreen = if (screen == 4) prevScreen else screen
-        show(4)
+    private fun privateSupported(): Boolean =
+        try {
+            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        } catch (e: Exception) {
+            false
+        }
+
+    private fun cleanupPrivate() {
+        if (tabs.any { it.priv && it.web != null }) return
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                ProfileStore.getInstance().deleteProfile(PRIV_PROFILE)
+            }
+        } catch (e: Exception) {
+            // profil absent ou encore utilisé
+        }
     }
 
-    private fun closeTab(i: Int) {
-        if (i !in tabs.indices) return
-        rememberClosed(tabs[i])
-        val t = tabs.removeAt(i)
+    private fun updateSecure() {
+        val secure = (cur in tabs.indices && tabs[cur].priv) || (screen == 4 && managerPrivate)
+        if (secure) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun visibleTabs(): List<Int> {
+        val l = ArrayList<Int>()
+        for (i in tabs.indices) {
+            if (tabs[i].priv == managerPrivate) l.add(i)
+        }
+        return l
+    }
+
+    private fun destroyTab(t: Tab) {
+        rememberClosed(t)
         val w = t.web
         if (w != null) {
             (w.parent as? ViewGroup)?.removeView(w)
             w.destroy()
         }
+        t.web = null
+    }
+
+    private fun openTabManager() {
+        if (screen == 3) captureThumb(tabs[cur])
+        prevScreen = if (screen == 4) prevScreen else screen
+        managerPrivate = tabs[cur].priv
+        show(4)
+    }
+
+    private fun closeTab(i: Int) {
+        if (i !in tabs.indices) return
+        val t = tabs.removeAt(i)
+        destroyTab(t)
         if (tabs.isEmpty()) tabs.add(Tab())
         cur = when {
             i < cur -> cur - 1
@@ -1040,21 +1102,24 @@ class MainActivity : Activity() {
             else -> cur
         }
         selectTab(cur)
+        cleanupPrivate()
     }
 
-    private fun closeAllTabs() {
-        for (t in tabs) {
-            rememberClosed(t)
-            val w = t.web
-            if (w != null) {
-                (w.parent as? ViewGroup)?.removeView(w)
-                w.destroy()
+    private fun closeAllTabs(priv: Boolean) {
+        val current = tabs[cur]
+        var i = tabs.size - 1
+        while (i >= 0) {
+            if (tabs[i].priv == priv) {
+                destroyTab(tabs[i])
+                tabs.removeAt(i)
             }
+            i--
         }
-        tabs.clear()
-        tabs.add(Tab())
-        cur = 0
-        selectTab(0)
+        if (tabs.isEmpty()) tabs.add(Tab())
+        val idx = tabs.indexOf(current)
+        cur = if (idx >= 0) idx else 0
+        selectTab(cur)
+        cleanupPrivate()
         refreshTabs()
     }
 
@@ -1099,8 +1164,8 @@ class MainActivity : Activity() {
     }
 
     private val tabAdapter = object : BaseAdapter() {
-        override fun getCount(): Int = tabs.size
-        override fun getItem(position: Int): Any = tabs[position]
+        override fun getCount(): Int = visibleTabs().size
+        override fun getItem(position: Int): Any = tabs[visibleTabs()[position]]
         override fun getItemId(position: Int): Long = position.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val row = (convertView as? FrameLayout) ?: makeTabRow()
@@ -1108,15 +1173,16 @@ class MainActivity : Activity() {
             val thumb = card.getChildAt(0) as ImageView
             val col = card.getChildAt(1) as LinearLayout
             val close = card.getChildAt(2) as TextView
-            val t = tabs[position]
+            val idx = visibleTabs()[position]
+            val t = tabs[idx]
             val title = if (t.title.isNotBlank()) t.title else if (t.url.isNotBlank()) t.url else "Nouvel onglet"
             val titleView = col.getChildAt(0) as TextView
             val urlView = col.getChildAt(1) as TextView
             titleView.text = title
             urlView.text = if (t.url.isBlank()) "Page d'accueil" else t.url
             val bmp = t.thumb
-            if (bmp != null) thumb.setImageBitmap(bmp) else thumb.setImageDrawable(null)
-            val isCurrent = position == cur
+            if (bmp != null && !t.priv) thumb.setImageBitmap(bmp) else thumb.setImageDrawable(null)
+            val isCurrent = idx == cur
             if (isCurrent) {
                 card.background = rounded(lighten(accent(), 0.72f), 18, 0, 0)
                 titleView.setTextColor(0xFF1B1030.toInt())
@@ -1129,7 +1195,7 @@ class MainActivity : Activity() {
                 close.setTextColor(GRAY)
             }
             close.setOnClickListener {
-                closeTab(position)
+                closeTab(idx)
                 refreshTabs()
             }
             return row
@@ -1141,11 +1207,38 @@ class MainActivity : Activity() {
         val column = LinearLayout(this)
         column.orientation = LinearLayout.VERTICAL
 
+        val pill = LinearLayout(this)
+        pill.orientation = LinearLayout.HORIZONTAL
+        pill.gravity = Gravity.CENTER
+        pill.background = rounded(0xFF14101F.toInt(), 30, 0, 0)
+        pill.setPadding(dp(6), dp(6), dp(6), dp(6))
+        tabModeActive = tv("Actifs", 15f, WHITE, true)
+        tabModeActive.gravity = Gravity.CENTER
+        tabModeActive.setPadding(dp(24), dp(12), dp(24), dp(12))
+        tabModeActive.setOnClickListener {
+            managerPrivate = false
+            refreshTabs()
+        }
+        tabModePrivate = tv("Privés", 15f, GRAY, true)
+        tabModePrivate.gravity = Gravity.CENTER
+        tabModePrivate.setPadding(dp(24), dp(12), dp(24), dp(12))
+        tabModePrivate.setOnClickListener {
+            managerPrivate = true
+            refreshTabs()
+        }
+        pill.addView(tabModeActive, lp(WRAP, WRAP))
+        pill.addView(tabModePrivate, lp(WRAP, WRAP))
+        val pillRow = LinearLayout(this)
+        pillRow.gravity = Gravity.CENTER_HORIZONTAL
+        pillRow.setPadding(0, dp(14), 0, dp(6))
+        pillRow.addView(pill, lp(WRAP, WRAP))
+        column.addView(pillRow, lp(MATCH, WRAP))
+
         val head = LinearLayout(this)
         head.orientation = LinearLayout.HORIZONTAL
         head.gravity = Gravity.CENTER_VERTICAL
-        head.setPadding(dp(18), dp(18), dp(10), dp(10))
-        tabTitle = tv("Onglets", 24f, WHITE, true)
+        head.setPadding(dp(18), dp(6), dp(10), dp(8))
+        tabTitle = tv("", 15f, GRAY, true)
         head.addView(tabTitle, lpw(0, WRAP, 1f))
         val recent = tv("Récents", 14f, GRAY, true)
         recent.setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -1153,7 +1246,7 @@ class MainActivity : Activity() {
         head.addView(recent, lp(WRAP, WRAP))
         val closeAll = tv("Tout fermer", 14f, GRAY, true)
         closeAll.setPadding(dp(8), dp(8), dp(8), dp(8))
-        closeAll.setOnClickListener { confirm("Fermer tous les onglets ?") { closeAllTabs() } }
+        closeAll.setOnClickListener { confirm("Fermer tous les onglets ?") { closeAllTabs(managerPrivate) } }
         head.addView(closeAll, lp(WRAP, WRAP))
         column.addView(head, lp(MATCH, WRAP))
 
@@ -1164,9 +1257,10 @@ class MainActivity : Activity() {
         tabList.setPadding(0, 0, 0, dp(100))
         tabList.adapter = tabAdapter
         tabList.setOnItemClickListener { _, _, pos, _ ->
-            if (pos in tabs.indices) {
-                selectTab(pos)
-                show(if (tabs[pos].url.isBlank()) 0 else 3)
+            val vis = visibleTabs()
+            if (pos in vis.indices) {
+                selectTab(vis[pos])
+                show(if (tabs[vis[pos]].url.isBlank()) 0 else 3)
             }
         }
         column.addView(tabList, lpw(MATCH, 0, 1f))
@@ -1174,18 +1268,25 @@ class MainActivity : Activity() {
 
         tabFab = tv("+", 34f, 0xFFFFFFFF.toInt(), true)
         tabFab.gravity = Gravity.CENTER
-        tabFab.setOnClickListener { openNewTab() }
+        tabFab.setOnClickListener { openNewTab(managerPrivate) }
         val fabLp = FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
         fabLp.bottomMargin = dp(20)
         tabPanel.addView(tabFab, fabLp)
     }
 
     private fun refreshTabs() {
-        tabTitle.text = "Onglets (" + tabs.size + ")"
+        val n = visibleTabs().size
+        tabTitle.text = if (managerPrivate) n.toString() + " onglet(s) privé(s)" else n.toString() + " onglet(s)"
+        val acc = accent()
+        tabModeActive.background = if (!managerPrivate) rounded(acc, 24, 0, 0) else rounded(0, 24, 0, 0)
+        tabModePrivate.background = if (managerPrivate) rounded(acc, 24, 0, 0) else rounded(0, 24, 0, 0)
+        tabModeActive.setTextColor(if (!managerPrivate) 0xFFFFFFFF.toInt() else GRAY)
+        tabModePrivate.setTextColor(if (managerPrivate) 0xFFFFFFFF.toInt() else GRAY)
         val g = GradientDrawable()
         g.shape = GradientDrawable.OVAL
-        g.setColor(accent())
+        g.setColor(acc)
         tabFab.background = g
+        updateSecure()
         tabAdapter.notifyDataSetChanged()
     }
 
@@ -1216,7 +1317,7 @@ class MainActivity : Activity() {
     }
 
     private fun rememberClosed(t: Tab) {
-        if (!t.url.startsWith("http")) return
+        if (t.priv || !t.url.startsWith("http")) return
         val l = loadList("closed")
         l.removeAll { it.isNotEmpty() && it[0] == t.url }
         l.add(0, listOf(clean(t.url), clean(t.title)))
@@ -1318,6 +1419,13 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun makeWebView(t: Tab): WebView {
         val w = WebView(this)
+        if (t.priv) {
+            try {
+                WebViewCompat.setProfile(w, PRIV_PROFILE)
+            } catch (e: Exception) {
+                // profil non disponible
+            }
+        }
         val s = w.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
@@ -1334,7 +1442,15 @@ class MainActivity : Activity() {
         val base = s.userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
         if (!::mobileUa.isInitialized) mobileUa = base
         s.userAgentString = if (desktop) desktopUa() else mobileUa
-        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        if (t.priv) {
+            try {
+                ProfileStore.getInstance().getOrCreateProfile(PRIV_PROFILE).cookieManager.setAcceptThirdPartyCookies(w, true)
+            } catch (e: Exception) {
+                // ignoré
+            }
+        } else {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        }
 
         w.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             startDownload(url, userAgent, contentDisposition, mimeType)
@@ -1378,7 +1494,7 @@ class MainActivity : Activity() {
                     showUrl(url)
                     updateBrowserNav()
                 }
-                addHistory(url, title)
+                if (!t.priv) addHistory(url, title)
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -1429,6 +1545,7 @@ class MainActivity : Activity() {
             ): Boolean {
                 if (!isUserGesture || resultMsg == null || tabs.size >= 20) return false
                 val nt = Tab()
+                nt.priv = t.priv
                 tabs.add(nt)
                 val nw = makeWebView(nt)
                 nt.web = nw
@@ -1688,64 +1805,113 @@ class MainActivity : Activity() {
         arrayOf("Automatique", "Sombre", "Clair")[prefs.getInt("mode", 0).coerceIn(0, 2)]
 
     private fun showMenu() {
-        val labels = ArrayList<String>()
-        val actions = ArrayList<() -> Unit>()
+        val items = ArrayList<MenuItem>()
         val inBrowser = screen == 3
-        labels.add("Nouvel onglet")
-        actions.add { openNewTab() }
-        labels.add("Onglets (" + tabs.size + ")")
-        actions.add { openTabManager() }
+        items.add(MenuItem("+", "Nouvel onglet") { openNewTab(false) })
+        items.add(MenuItem("◆", "Nouvel onglet privé") { openNewTab(true) })
+        items.add(MenuItem("□", "Onglets (" + tabs.size + ")") { openTabManager() })
         if (inBrowser) {
-            labels.add("Fermer cet onglet")
-            actions.add {
+            items.add(MenuItem("✕", "Fermer cet onglet") {
                 closeTab(cur)
                 show(if (tabs[cur].url.isBlank()) 0 else 3)
-            }
+            })
         }
-        labels.add("Historique")
-        actions.add { show(1) }
-        labels.add("Favoris")
-        actions.add { show(2) }
-        labels.add("Téléchargements")
-        actions.add { openDownloads() }
+        items.add(MenuItem("", "") {})
+        items.add(MenuItem("↺", "Historique") { show(1) })
+        items.add(MenuItem("★", "Favoris") { show(2) })
+        items.add(MenuItem("↓", "Téléchargements") { openDownloads() })
         if (inBrowser) {
-            labels.add(if (isFav()) "Retirer des favoris" else "Ajouter aux favoris")
-            actions.add { toggleFav() }
-            labels.add("Partager la page")
-            actions.add { share() }
-            labels.add("Rechercher dans la page")
-            actions.add { openFind() }
-            labels.add("Traduire la page")
-            actions.add { translatePage() }
-            labels.add("Niveau de zoom")
-            actions.add { zoomDialog() }
-            labels.add(if (desktop) "Version mobile" else "Version ordinateur")
-            actions.add {
+            items.add(MenuItem("", "") {})
+            items.add(MenuItem("↗", "Partager la page") { share() })
+            items.add(MenuItem("/", "Rechercher dans la page") { openFind() })
+            items.add(MenuItem("A", "Traduire la page") { translatePage() })
+            items.add(MenuItem("±", "Niveau de zoom") { zoomDialog() })
+            items.add(MenuItem("▭", if (desktop) "Version mobile" else "Version ordinateur") {
                 setDesktop(!desktop)
                 web.reload()
-            }
-            labels.add("Plein écran")
-            actions.add { setPageFullscreen(true) }
-            labels.add("Enregistrer en PDF")
-            actions.add { savePdf() }
-            labels.add("Capturer l'écran")
-            actions.add { screenshot() }
+            })
+            items.add(MenuItem("▣", "Plein écran") { setPageFullscreen(true) })
+            items.add(MenuItem("P", "Enregistrer en PDF") { savePdf() })
+            items.add(MenuItem("◻", "Capturer l'écran") { screenshot() })
         }
-        labels.add("Couleur du thème")
-        actions.add { pickColor() }
-        labels.add("Mode : " + modeName())
-        actions.add { pickMode() }
-        labels.add("Moteur de recherche : " + engines[engineIndex()].name)
-        actions.add { pickEngine() }
-        labels.add("Effacer l'historique")
-        actions.add { confirm("Effacer tout l'historique ?") { clearHistory() } }
-        labels.add("Effacer cookies et cache")
-        actions.add {
+        items.add(MenuItem("", "") {})
+        items.add(MenuItem("◐", "Couleur du thème") { pickColor() })
+        items.add(MenuItem("☾", "Mode : " + modeName()) { pickMode() })
+        items.add(MenuItem("◎", "Moteur : " + engines[engineIndex()].name) { pickEngine() })
+        items.add(MenuItem("✕", "Effacer l'historique") {
+            confirm("Effacer tout l'historique ?") { clearHistory() }
+        })
+        items.add(MenuItem("✕", "Effacer cookies et cache") {
             confirm("Effacer les cookies et le cache ? Tu seras déconnecté des sites.") { clearBrowsingData() }
+        })
+        items.add(MenuItem("i", "À propos") { about() })
+
+        var dlg: AlertDialog? = null
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(0, dp(8), 0, dp(8))
+
+        if (inBrowser) {
+            val top = LinearLayout(this)
+            top.orientation = LinearLayout.HORIZONTAL
+            top.gravity = Gravity.CENTER
+            top.setPadding(dp(12), dp(8), dp(12), dp(8))
+            val icons = arrayOf("←", "→", if (isFav()) "★" else "☆", "↓", "↻")
+            val enabled = booleanArrayOf(web.canGoBack(), web.canGoForward(), true, true, true)
+            for (k in icons.indices) {
+                val b = tv(icons[k], 20f, if (enabled[k]) WHITE else 0xFF77747C.toInt(), true)
+                b.gravity = Gravity.CENTER
+                b.background = rounded(0xFF3A3840.toInt(), 24, 0, 0)
+                b.setOnClickListener {
+                    dlg?.dismiss()
+                    when (k) {
+                        0 -> if (web.canGoBack()) web.goBack()
+                        1 -> if (web.canGoForward()) web.goForward()
+                        2 -> toggleFav()
+                        3 -> openDownloads()
+                        else -> web.reload()
+                    }
+                }
+                val bl = lpw(0, dp(48), 1f)
+                bl.setMargins(dp(4), 0, dp(4), 0)
+                top.addView(b, bl)
+            }
+            col.addView(top, lp(MATCH, WRAP))
         }
-        labels.add("À propos")
-        actions.add { about() }
-        dialogBuilder().setItems(labels.toTypedArray()) { _, which -> actions[which]() }.show()
+
+        for (m in items) {
+            if (m.label.isEmpty()) {
+                val line = View(this)
+                line.setBackgroundColor(0x33FFFFFF)
+                val ll = lp(MATCH, dp(1))
+                ll.setMargins(dp(16), dp(6), dp(16), dp(6))
+                col.addView(line, ll)
+            } else {
+                val row = LinearLayout(this)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.gravity = Gravity.CENTER_VERTICAL
+                row.setPadding(dp(20), dp(13), dp(20), dp(13))
+                val g = tv(m.glyph, 20f, 0xFFCFCBD8.toInt(), true)
+                g.gravity = Gravity.CENTER
+                row.addView(g, lp(dp(36), WRAP))
+                val l = tv(m.label, 16f, WHITE, false)
+                val lLp = lpw(0, WRAP, 1f)
+                lLp.leftMargin = dp(14)
+                row.addView(l, lLp)
+                row.setOnClickListener {
+                    dlg?.dismiss()
+                    m.action()
+                }
+                col.addView(row, lp(MATCH, WRAP))
+            }
+        }
+
+        val sv = ScrollView(this)
+        sv.addView(col)
+        val d = AlertDialog.Builder(this).setView(sv).create()
+        d.window?.setBackgroundDrawable(rounded(0xFF2B2930.toInt(), 24, 0, 0))
+        dlg = d
+        d.show()
     }
 
     private fun pickColor() {
@@ -1909,7 +2075,11 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         webHolder.removeAllViews()
-        for (t in tabs) t.web?.destroy()
+        for (t in tabs) {
+            t.web?.destroy()
+            t.web = null
+        }
+        cleanupPrivate()
         super.onDestroy()
     }
 }
