@@ -932,7 +932,7 @@ class MainActivity : Activity() {
                 customCb = callback
                 view.setBackgroundColor(0xFF000000.toInt())
                 (window.decorView as ViewGroup).addView(view, ViewGroup.LayoutParams(MATCH, MATCH))
-                setImmersive(true)
+                setVideoFullscreen(true)
             }
 
             override fun onHideCustomView() {
@@ -967,14 +967,14 @@ class MainActivity : Activity() {
         val v = customView ?: return
         (window.decorView as ViewGroup).removeView(v)
         customView = null
-        setImmersive(false)
+        setVideoFullscreen(false)
         customCb?.onCustomViewHidden()
         customCb = null
         applyBars()
     }
 
     @Suppress("DEPRECATION")
-    private fun setImmersive(on: Boolean) {
+    private fun setVideoFullscreen(on: Boolean) {
         if (Build.VERSION.SDK_INT >= 30) {
             val c = window.insetsController ?: return
             if (on) {
