@@ -16,6 +16,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -34,6 +35,7 @@ import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -95,8 +97,22 @@ class MainActivity : Activity() {
         Site("GitHub", "https://github.com", 0)
     )
 
+    private class Engine(val name: String, val url: String)
+
+    private val engines = listOf(
+        Engine("Google", "https://www.google.com/search?q="),
+        Engine("Yahoo", "https://search.yahoo.com/search?p="),
+        Engine("Bing", "https://www.bing.com/search?q="),
+        Engine("DuckDuckGo", "https://duckduckgo.com/?q="),
+        Engine("Ecosia", "https://www.ecosia.org/search?q="),
+        Engine("Qwant", "https://www.qwant.com/?q="),
+        Engine("Startpage", "https://www.startpage.com/sp/search?query="),
+        Engine("Amazon", "https://www.amazon.com/s?k="),
+        Engine("eBay", "https://www.ebay.com/sch/i.html?_nkw="),
+        Engine("Wikipedia", "https://fr.wikipedia.org/w/index.php?search=")
+    )
+
     companion object {
-        private const val SEARCH = "https://duckduckgo.com/?q="
         private const val REQ_VOICE = 55
         private const val REQ_FILE = 56
         private const val REQ_STORAGE = 77
@@ -839,7 +855,7 @@ class MainActivity : Activity() {
         if (s.isEmpty()) return "https://duckduckgo.com/"
         if (s.startsWith("http://") || s.startsWith("https://")) return s
         val looksLikeHost = !s.contains(" ") && s.contains(".")
-        return if (looksLikeHost) "https://$s" else SEARCH + Uri.encode(s)
+        return if (looksLikeHost) "https://$s" else searchBase() + Uri.encode(s)
     }
 
     private fun openUrl(raw: String) {
@@ -867,7 +883,9 @@ class MainActivity : Activity() {
         s.loadWithOverviewMode = true
         s.javaScriptCanOpenWindowsAutomatically = false
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-        mobileUa = s.userAgentString
+        mobileUa = s.userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
+        s.userAgentString = mobileUa
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
 
         web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             startDownload(url, userAgent, contentDisposition, mimeType)
@@ -909,10 +927,20 @@ class MainActivity : Activity() {
                 if (request != null && request.isForMainFrame) {
                     view?.loadDataWithBaseURL(
                         null,
-                        errorPage(error?.description?.toString() ?: "Erreur inconnue"),
+                        errorPage(error?.description?.toString() ?: "Erreur inconnue", request.url.toString()),
                         "text/html", "utf-8", request.url.toString()
                     )
                 }
+            }
+
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                handler?.cancel()
+                val u = error?.url ?: ""
+                view?.loadDataWithBaseURL(
+                    null,
+                    errorPage("Le certificat de sécurité de ce site n'est pas valide.", u),
+                    "text/html", "utf-8", u
+                )
             }
         }
 
@@ -993,10 +1021,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun errorPage(msg: String): String =
+    private fun errorPage(msg: String, url: String): String =
         "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>" +
             "<body style='background:#0B0B14;color:#ECE9F7;font-family:sans-serif;padding:32px'>" +
             "<h2>Page inaccessible</h2><p>${TextUtils.htmlEncode(msg)}</p>" +
+            "<p style='color:#A9A3C0;word-break:break-all'>${TextUtils.htmlEncode(url)}</p>" +
             "<p>Vérifie ta connexion puis recharge la page.</p></body></html>"
 
     private fun showUrl(url: String?) {
@@ -1153,6 +1182,8 @@ class MainActivity : Activity() {
         actions.add { pickColor() }
         labels.add("Mode : " + modeName())
         actions.add { pickMode() }
+        labels.add("Moteur de recherche : " + engines[engineIndex()].name)
+        actions.add { pickEngine() }
         if (screen == 3) {
             labels.add(if (desktop) "Version mobile" else "Version ordinateur")
             actions.add {
@@ -1190,6 +1221,20 @@ class MainActivity : Activity() {
             .setSingleChoiceItems(arrayOf("Automatique", "Sombre", "Clair"), prefs.getInt("mode", 0)) { d, i ->
                 prefs.edit().putInt("mode", i).apply()
                 applyTheme()
+                d.dismiss()
+            }.show()
+    }
+
+    private fun engineIndex(): Int = prefs.getInt("engine", 3).coerceIn(0, engines.lastIndex)
+
+    private fun searchBase(): String = engines[engineIndex()].url
+
+    private fun pickEngine() {
+        val names = engines.map { it.name }.toTypedArray()
+        dialogBuilder().setTitle("Moteur de recherche")
+            .setSingleChoiceItems(names, engineIndex()) { d, i ->
+                prefs.edit().putInt("engine", i).apply()
+                toast("Recherche : " + engines[i].name)
                 d.dismiss()
             }.show()
     }
