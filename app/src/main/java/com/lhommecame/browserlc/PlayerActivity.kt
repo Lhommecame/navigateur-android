@@ -516,8 +516,11 @@ class PlayerActivity : Activity() {
 
     private fun speedDialog() {
         val names = Array(speeds.size) { speedLabel(speeds[it]) + "x" }
-        var idx = speeds.indexOf(player.playbackParameters.speed)
-        if (idx < 0) idx = 2
+        var idx = 2
+        val cs = player.playbackParameters.speed
+        for (k in speeds.indices) {
+            if (Math.abs(speeds[k] - cs) < 0.01f) idx = k
+        }
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Vitesse de lecture")
             .setSingleChoiceItems(names, idx) { d, i ->
