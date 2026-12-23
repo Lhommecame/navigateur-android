@@ -91,6 +91,7 @@ class MainActivity : Activity() {
         var loading: Boolean = false
         var thumb: Bitmap? = null
         var priv: Boolean = false
+        var mediaUrl: String? = null
         var blocked: Int = 0
         var popup: Boolean = false
     }
@@ -187,6 +188,7 @@ class MainActivity : Activity() {
     private val findButtons = ArrayList<TextView>()
     private var pageFullscreen = false
     private var managerPrivate = false
+    private lateinit var mediaChip: TextView
     private lateinit var adBlock: AdBlocker
     private lateinit var shieldBtn: TextView
     private var heroView: HeroView? = null
@@ -322,6 +324,14 @@ class MainActivity : Activity() {
         buildMainLayer()
         root.addView(mainLayer, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(browserLayer, FrameLayout.LayoutParams(MATCH, MATCH))
+        mediaChip = tv("►  Lire", 15f, 0xFFFFFFFF.toInt(), true)
+        mediaChip.gravity = Gravity.CENTER
+        mediaChip.setPadding(dp(18), dp(12), dp(18), dp(12))
+        mediaChip.visibility = View.GONE
+        mediaChip.setOnClickListener { playCurrentMedia() }
+        val chipLp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.END)
+        chipLp.setMargins(0, 0, dp(16), dp(72))
+        root.addView(mediaChip, chipLp)
         buildSheet()
         root.addView(sheetLayer, FrameLayout.LayoutParams(MATCH, MATCH))
 
@@ -1000,6 +1010,7 @@ class MainActivity : Activity() {
         updateNav()
         applyBars()
         updateSecure()
+        updateMediaChip()
     }
 
     private fun toUrl(input: String): String {
@@ -1438,6 +1449,10 @@ class MainActivity : Activity() {
             return
         }
         val mime = dm.getMimeTypeForDownloadedFile(d.id) ?: "*/*"
+        if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+            openPlayerUri(uri, d.name)
+            return
+        }
         val i = Intent(Intent.ACTION_VIEW)
         i.setDataAndType(uri, mime)
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1688,7 +1703,9 @@ class MainActivity : Activity() {
         tiles.add(sheetTile("Favoris", R.drawable.nav_fav, "", sheetAction { show(2) }))
         tiles.add(sheetTile("Téléchargements", R.drawable.nav_dl, "", sheetAction { show(5) }))
         tiles.add(sheetTile("Historique", R.drawable.nav_history, "", sheetAction { show(1) }))
+        tiles.add(sheetTile("Vidéo locale", 0, "►", sheetAction { pickLocalMedia() }))
         if (inBrowser) {
+            if (tabs[cur].mediaUrl != null) tiles.add(sheetTile("Lire la vidéo", 0, "►", sheetAction { playCurrentMedia() }))
             tiles.add(sheetTile("Rechercher", 0, "/", sheetAction { openFind() }))
             tiles.add(sheetTile("Partager", 0, "↗", sheetAction { share() }))
             tiles.add(sheetTile("Traduire", 0, "A", sheetAction { translatePage() }))
@@ -1770,6 +1787,74 @@ class MainActivity : Activity() {
         toast("Pop-up publicitaire bloqué")
     }
 
+    // ================= Lecteur vidéo natif =================
+
+    private fun sniffMedia(t: Tab, url: String) {
+        val lower = url.lowercase()
+        var end = lower.length
+        val q = lower.indexOf('?')
+        if (q >= 0) end = q
+        val path = lower.substring(0, end)
+        val exts = arrayOf(".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav")
+        var found = false
+        for (e in exts) {
+            if (path.endsWith(e)) found = true
+        }
+        if (!found || t.mediaUrl == url) return
+        t.mediaUrl = url
+        if (isCur(t)) root.post { updateMediaChip() }
+    }
+
+    private fun updateMediaChip() {
+        if (!::mediaChip.isInitialized) return
+        val show = screen == 3 && !pageFullscreen && cur in tabs.indices && tabs[cur].mediaUrl != null
+        mediaChip.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) mediaChip.background = rounded(accent(), 24, 0, 0)
+    }
+
+    private fun playCurrentMedia() {
+        val t = tabs[cur]
+        val m = t.mediaUrl
+        if (m == null) {
+            toast("Aucune vidéo détectée sur cette page")
+            return
+        }
+        web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(x){try{x.pause()}catch(e){}})", null)
+        openPlayer(m, t.title, t.url)
+    }
+
+    private fun openPlayer(url: String, title: String?, referer: String?) {
+        val i = Intent(this, PlayerActivity::class.java)
+        i.putExtra(PlayerActivity.EXTRA_URL, url)
+        i.putExtra(PlayerActivity.EXTRA_TITLE, title ?: "")
+        i.putExtra(PlayerActivity.EXTRA_REFERER, referer ?: "")
+        i.putExtra(PlayerActivity.EXTRA_UA, web.settings.userAgentString)
+        i.putExtra(PlayerActivity.EXTRA_COOKIE, CookieManager.getInstance().getCookie(url) ?: "")
+        i.putExtra(PlayerActivity.EXTRA_ACCENT, accent())
+        startActivity(i)
+    }
+
+    private fun openPlayerUri(uri: Uri, title: String?) {
+        val i = Intent(this, PlayerActivity::class.java)
+        i.data = uri
+        i.putExtra(PlayerActivity.EXTRA_TITLE, title ?: (uri.lastPathSegment ?: ""))
+        i.putExtra(PlayerActivity.EXTRA_ACCENT, accent())
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(i)
+    }
+
+    private fun pickLocalMedia() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "*/*"
+        i.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*", "audio/*"))
+        try {
+            startActivityForResult(i, 57)
+        } catch (e: Exception) {
+            toast("Sélecteur de fichiers indisponible")
+        }
+    }
+
     // ================= Onglets =================
 
     private fun isCur(t: Tab): Boolean = cur in tabs.indices && tabs[cur] === t
@@ -1830,6 +1915,7 @@ class MainActivity : Activity() {
         progress.visibility = View.INVISIBLE
         updateBrowserNav()
         tabBtn.text = tabs.size.toString()
+        updateMediaChip()
         updateShield()
         urlField.hint = if (t.priv) "Navigation privée : adresse ou recherche" else "Rechercher ou saisir une adresse"
         updateSecure()
@@ -2279,7 +2365,10 @@ class MainActivity : Activity() {
                 if (request == null) return null
                 val accept = request.requestHeaders?.get("Accept")
                 val u = request.url.toString()
-                if (!adBlock.shouldBlock(u, hostOf(t.url), request.isForMainFrame, accept)) return null
+                if (!adBlock.shouldBlock(u, hostOf(t.url), request.isForMainFrame, accept)) {
+                    sniffMedia(t, u)
+                    return null
+                }
                 t.blocked++
                 adBlock.countBlocked()
                 if (request.isForMainFrame) {
@@ -2308,6 +2397,8 @@ class MainActivity : Activity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 t.loading = true
                 t.blocked = 0
+                t.mediaUrl = null
+                root.post { updateMediaChip() }
                 if (url != null && !url.startsWith("data:")) t.url = url
                 if (isCur(t)) {
                     setLoading(true)
@@ -2575,6 +2666,9 @@ class MainActivity : Activity() {
         if (requestCode == REQ_VOICE && resultCode == RESULT_OK) {
             val t = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
             if (t != null) openUrl(t)
+        } else if (requestCode == 57 && resultCode == RESULT_OK) {
+            val picked = data?.data
+            if (picked != null) openPlayerUri(picked, null)
         } else if (requestCode == REQ_FILE) {
             fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             fileCb = null
@@ -2656,8 +2750,10 @@ class MainActivity : Activity() {
         items.add(MenuItem("↺", "Historique") { show(1) })
         items.add(MenuItem("★", "Favoris") { show(2) })
         items.add(MenuItem("↓", "Téléchargements") { openDownloads() })
+        items.add(MenuItem("►", "Ouvrir une vidéo locale") { pickLocalMedia() })
         if (inBrowser) {
             items.add(MenuItem("", "") {})
+            if (tabs[cur].mediaUrl != null) items.add(MenuItem("►", "Lire dans le lecteur BrowserLC") { playCurrentMedia() })
             items.add(MenuItem("↗", "Partager la page") { share() })
             items.add(MenuItem("/", "Rechercher dans la page") { openFind() })
             items.add(MenuItem("A", "Traduire la page") { translatePage() })
