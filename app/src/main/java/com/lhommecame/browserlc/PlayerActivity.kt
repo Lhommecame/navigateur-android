@@ -64,6 +64,7 @@ class PlayerActivity : Activity() {
         const val EXTRA_UA = "ua"
         const val EXTRA_COOKIE = "cookie"
         const val EXTRA_ACCENT = "accent"
+        const val EXTRA_TYPE = "type"
     }
 
     private val speeds = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 4f, 5f)
@@ -369,9 +370,10 @@ class PlayerActivity : Activity() {
 
         val lower = uri.toString().lowercase()
         val b = MediaItem.Builder().setUri(uri)
-        if (lower.contains(".m3u8")) {
+        val hint = intent.getStringExtra(EXTRA_TYPE) ?: ""
+        if (hint == "hls" || lower.contains(".m3u8")) {
             b.setMimeType(MimeTypes.APPLICATION_M3U8)
-        } else if (lower.contains(".mpd")) {
+        } else if (hint == "dash" || lower.contains(".mpd")) {
             b.setMimeType(MimeTypes.APPLICATION_MPD)
         }
 
@@ -417,10 +419,15 @@ class PlayerActivity : Activity() {
     }
 
     private fun showError(error: PlaybackException) {
+        val cause = error.cause
+        var detail = error.errorCodeName
+        if (cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+            detail = "le serveur a répondu " + cause.responseCode
+        }
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Lecture impossible")
             .setMessage(
-                "Ce média n'a pas pu être lu (" + error.errorCodeName + ").\n\n" +
+                "Ce média n'a pas pu être lu (" + detail + ").\n\n" +
                     "Le format n'est peut-être pas pris en charge par ton téléphone, ou le lien a expiré."
             )
             .setPositiveButton("Réessayer") { _, _ ->

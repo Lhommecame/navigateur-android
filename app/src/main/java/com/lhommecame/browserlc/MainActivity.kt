@@ -74,6 +74,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import org.json.JSONObject
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -92,6 +93,9 @@ class MainActivity : Activity() {
         var thumb: Bitmap? = null
         var priv: Boolean = false
         var mediaUrl: String? = null
+        var mediaReferer: String? = null
+        var mediaScore: Int = 0
+        var mediaType: String = ""
         var blocked: Int = 0
         var popup: Boolean = false
     }
@@ -1789,20 +1793,128 @@ class MainActivity : Activity() {
 
     // ================= Lecteur vidéo natif =================
 
-    private fun sniffMedia(t: Tab, url: String) {
+    private fun sniffMedia(t: Tab, url: String, referer: String?) {
         val lower = url.lowercase()
         var end = lower.length
         val q = lower.indexOf('?')
         if (q >= 0) end = q
         val path = lower.substring(0, end)
-        val exts = arrayOf(".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav")
-        var found = false
-        for (e in exts) {
-            if (path.endsWith(e)) found = true
+        var score = 0
+        var type = ""
+        if (path.endsWith(".m3u8")) {
+            score = 3
+            type = "hls"
+        } else if (path.endsWith(".mpd")) {
+            score = 3
+            type = "dash"
+        } else {
+            val exts = arrayOf(".mp4", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav")
+            for (e in exts) {
+                if (path.endsWith(e)) score = 1
+            }
         }
-        if (!found || t.mediaUrl == url) return
+        if (score == 0) return
+        setMedia(t, url, if (referer != null && referer.isNotEmpty()) referer else t.url, score, type)
+    }
+
+    private fun setMedia(t: Tab, url: String, referer: String?, score: Int, type: String) {
+        if (t.mediaUrl == url) return
+        if (t.mediaUrl != null) {
+            if (score < t.mediaScore) return
+            if (score == t.mediaScore && type != "") return
+        }
         t.mediaUrl = url
+        t.mediaReferer = referer
+        t.mediaScore = score
+        t.mediaType = type
         if (isCur(t)) root.post { updateMediaChip() }
+    }
+
+    private fun onMediaMessage(t: Tab, data: String?) {
+        if (data == null) return
+        try {
+            val o = JSONObject(data)
+            val u = o.getString("u")
+            val r = o.optString("r", "")
+            val ty = o.optString("t", "").lowercase()
+            if (!(u.startsWith("http://") || u.startsWith("https://"))) return
+            if (ty.contains("mp2t")) return
+            var score = 1
+            var type = ""
+            if (ty.contains("mpegurl")) {
+                score = 3
+                type = "hls"
+            } else if (ty.contains("dash+xml")) {
+                score = 3
+                type = "dash"
+            } else if (ty == "el") {
+                score = 2
+            }
+            setMedia(t, u, if (r.isEmpty()) t.url else r, score, type)
+        } catch (e: Exception) {
+            // message ignoré
+        }
+    }
+
+    private val mediaJs = """
+(function(){
+  if (window.__blcm) return; window.__blcm = 1;
+  function post(u, t){
+    try {
+      if (!u || u.indexOf('blob:') === 0 || u.indexOf('data:') === 0) return;
+      blcMedia.postMessage(JSON.stringify({u: new URL(u, location.href).href, r: location.href, t: t || ''}));
+    } catch(e) {}
+  }
+  function isMedia(ct){
+    ct = (ct || '').toLowerCase();
+    return ct.indexOf('mpegurl') >= 0 || ct.indexOf('dash+xml') >= 0 || ct.indexOf('video/') === 0 || ct.indexOf('audio/') === 0;
+  }
+  var of = window.fetch;
+  if (of) {
+    window.fetch = function(){
+      var a = arguments;
+      return of.apply(this, a).then(function(res){
+        try {
+          if (isMedia(res.headers.get('content-type'))) {
+            post(res.url || (typeof a[0] === 'string' ? a[0] : a[0].url), res.headers.get('content-type'));
+          }
+        } catch(e) {}
+        return res;
+      });
+    };
+  }
+  var xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(m, u){ this.__u = u; return xo.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function(){
+    var x = this;
+    x.addEventListener('readystatechange', function(){
+      if (x.readyState === 2) {
+        try {
+          var ct = x.getResponseHeader('content-type');
+          if (isMedia(ct)) post(x.responseURL || x.__u, ct);
+        } catch(e) {}
+      }
+    });
+    return xs.apply(this, arguments);
+  };
+  document.addEventListener('loadedmetadata', function(e){
+    try { var s = e.target.currentSrc || e.target.src; if (s) post(s, 'el'); } catch(x) {}
+  }, true);
+})();
+"""
+
+    private fun installMediaSniffer(w: WebView, t: Tab) {
+        try {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
+                !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            ) return
+            WebViewCompat.addWebMessageListener(w, "blcMedia", setOf("*")) { _, message, _, _, _ ->
+                onMediaMessage(t, message.data)
+            }
+            WebViewCompat.addDocumentStartJavaScript(w, mediaJs, setOf("*"))
+        } catch (e: Exception) {
+            // détection avancée indisponible : la détection par adresse reste active
+        }
     }
 
     private fun updateMediaChip() {
@@ -1820,14 +1932,15 @@ class MainActivity : Activity() {
             return
         }
         web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(x){try{x.pause()}catch(e){}})", null)
-        openPlayer(m, t.title, t.url)
+        openPlayer(m, t.title, t.mediaReferer ?: t.url, t.mediaType)
     }
 
-    private fun openPlayer(url: String, title: String?, referer: String?) {
+    private fun openPlayer(url: String, title: String?, referer: String?, type: String = "") {
         val i = Intent(this, PlayerActivity::class.java)
         i.putExtra(PlayerActivity.EXTRA_URL, url)
         i.putExtra(PlayerActivity.EXTRA_TITLE, title ?: "")
         i.putExtra(PlayerActivity.EXTRA_REFERER, referer ?: "")
+        i.putExtra(PlayerActivity.EXTRA_TYPE, type)
         i.putExtra(PlayerActivity.EXTRA_UA, web.settings.userAgentString)
         i.putExtra(PlayerActivity.EXTRA_COOKIE, CookieManager.getInstance().getCookie(url) ?: "")
         i.putExtra(PlayerActivity.EXTRA_ACCENT, accent())
@@ -2360,13 +2473,15 @@ class MainActivity : Activity() {
             }
         }
 
+        installMediaSniffer(w, t)
+
         w.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 if (request == null) return null
                 val accept = request.requestHeaders?.get("Accept")
                 val u = request.url.toString()
                 if (!adBlock.shouldBlock(u, hostOf(t.url), request.isForMainFrame, accept)) {
-                    sniffMedia(t, u)
+                    sniffMedia(t, u, request.requestHeaders?.get("Referer"))
                     return null
                 }
                 t.blocked++
@@ -2398,6 +2513,9 @@ class MainActivity : Activity() {
                 t.loading = true
                 t.blocked = 0
                 t.mediaUrl = null
+                t.mediaReferer = null
+                t.mediaScore = 0
+                t.mediaType = ""
                 root.post { updateMediaChip() }
                 if (url != null && !url.startsWith("data:")) t.url = url
                 if (isCur(t)) {
