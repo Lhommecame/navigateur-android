@@ -192,6 +192,9 @@ class MainActivity : Activity() {
     private val findButtons = ArrayList<TextView>()
     private var pageFullscreen = false
     private var managerPrivate = false
+    private var jsCount = 0
+    private var snifferInfo = "non installé"
+    private val mediaLogLines = ArrayList<String>()
     private lateinit var mediaChip: TextView
     private lateinit var adBlock: AdBlocker
     private lateinit var shieldBtn: TextView
@@ -1791,6 +1794,44 @@ class MainActivity : Activity() {
         toast("Pop-up publicitaire bloqué")
     }
 
+    private fun mediaLog(msg: String) {
+        synchronized(mediaLogLines) {
+            mediaLogLines.add(if (msg.length > 170) msg.substring(0, 170) else msg)
+            while (mediaLogLines.size > 14) mediaLogLines.removeAt(0)
+        }
+    }
+
+    private fun mediaDiagnostic() {
+        val nl = System.lineSeparator()
+        val sb = StringBuilder()
+        val pkg = try {
+            WebView.getCurrentWebViewPackage()
+        } catch (e: Exception) {
+            null
+        }
+        sb.append("WebView : ").append(pkg?.versionName ?: "?").append(nl)
+        sb.append("Détecteur avancé : ").append(snifferInfo).append(nl)
+        sb.append("Messages reçus du site : ").append(jsCount).append(nl)
+        val t = tabs[cur]
+        sb.append("Page : ").append(t.url).append(nl)
+        sb.append("Détecté : ").append(t.mediaUrl ?: "rien").append(nl)
+        sb.append("Type : ").append(t.mediaType).append(" / score ").append(t.mediaScore).append(nl)
+        sb.append("Référence : ").append(t.mediaReferer ?: "-").append(nl).append(nl)
+        sb.append("Derniers événements :").append(nl)
+        synchronized(mediaLogLines) {
+            for (l in mediaLogLines) sb.append(l).append(nl)
+        }
+        val text = sb.toString()
+        dialogBuilder().setTitle("Diagnostic vidéo").setMessage(text)
+            .setPositiveButton("Copier") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("diagnostic", text))
+                toast("Copié : colle-le dans la conversation")
+            }
+            .setNegativeButton("Fermer", null)
+            .show()
+    }
+
     // ================= Lecteur vidéo natif =================
 
     private fun sniffMedia(t: Tab, url: String, referer: String?) {
@@ -1814,6 +1855,7 @@ class MainActivity : Activity() {
             }
         }
         if (score == 0) return
+        mediaLog("req " + score + " " + url)
         setMedia(t, url, if (referer != null && referer.isNotEmpty()) referer else t.url, score, type)
     }
 
@@ -1823,6 +1865,7 @@ class MainActivity : Activity() {
             if (score < t.mediaScore) return
             if (score == t.mediaScore && type != "") return
         }
+        mediaLog("=> " + url + " ref=" + referer)
         t.mediaUrl = url
         t.mediaReferer = referer
         t.mediaScore = score
@@ -1837,6 +1880,8 @@ class MainActivity : Activity() {
             val u = o.getString("u")
             val r = o.optString("r", "")
             val ty = o.optString("t", "").lowercase()
+            jsCount++
+            mediaLog("js " + ty + " " + u)
             if (!(u.startsWith("http://") || u.startsWith("https://"))) return
             if (ty.contains("mp2t")) return
             var score = 1
@@ -1907,13 +1952,17 @@ class MainActivity : Activity() {
         try {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
                 !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-            ) return
+            ) {
+                snifferInfo = "non pris en charge par ce WebView"
+                return
+            }
             WebViewCompat.addWebMessageListener(w, "blcMedia", setOf("*")) { _, message, _, _, _ ->
                 onMediaMessage(t, message.data)
             }
             WebViewCompat.addDocumentStartJavaScript(w, mediaJs, setOf("*"))
+            snifferInfo = "actif"
         } catch (e: Exception) {
-            // détection avancée indisponible : la détection par adresse reste active
+            snifferInfo = "erreur : " + e.toString()
         }
     }
 
@@ -2869,6 +2918,7 @@ class MainActivity : Activity() {
         items.add(MenuItem("★", "Favoris") { show(2) })
         items.add(MenuItem("↓", "Téléchargements") { openDownloads() })
         items.add(MenuItem("►", "Ouvrir une vidéo locale") { pickLocalMedia() })
+        items.add(MenuItem("?", "Diagnostic vidéo") { mediaDiagnostic() })
         if (inBrowser) {
             items.add(MenuItem("", "") {})
             if (tabs[cur].mediaUrl != null) items.add(MenuItem("►", "Lire dans le lecteur BrowserLC") { playCurrentMedia() })
